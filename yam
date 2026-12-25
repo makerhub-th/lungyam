@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""yam: control Lung Yam from the host computer. Standard library only.
+
+  ./yam setup              create .env and config/config.yml
+  ./yam scan [--save IP]   find cameras on this network, remember one of them
+  ./yam chat-id            show the Telegram chat id of people who wrote to your bot
+  ./yam start | stop       start / stop everything
+  ./yam password           show the first web login password
+  ./yam test               send a live picture to Telegram
+  ./yam status             what is running, is there a picture
+  ./yam ai on | off        optional caption by a local model (3.4 GB download)
+  ./yam heal               fix known problems once (the service runs this)
+  ./yam service            run heal every 2 minutes and after a reboot (sudo)
+
+scan and heal accept --net 192.168.1.0/24 when the network is guessed wrong.
+"""
+import concurrent.futures, getpass, ipaddress, json, os, re, shutil, socket, subprocess, sys, time, urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ENV = f"{HERE}/.env"
+OFF = f"{HERE}/state/off"          # exists = the owner stopped it on purpose
+MODEL_URL = "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/"
+MODEL_FILES = ["gemma-4-E2B-it-Q4_0.gguf", "mmproj-gemma-4-E2B-it-Q8_0.gguf"]
+
+
+def sh(*cmd, **kw):
+    return subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, **kw)
+
+
+def compose(*args):
+    r = subprocess.run(["docker", "compose", *args], cwd=HERE)
+    if r.returncode:
+        sys.exit(r.returncode)
+
+
+def env():
+    if not os.path.exists(ENV):
+        sys.exit("no .env yet: run ./yam setup")
+    out = {}
+    for line in open(ENV, encoding="utf-8"):
+        if "=" in line and not line.startswith("#"):
+            k, v = line.rstrip("\n").split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def set_env(**new):
+    lines = open(ENV, encoding="utf-8").read().splitlines()
+    for k, v in new.items():
+        for i, line in enumerate(lines):
+            if line.startswith(f"{k}="):
+                lines[i] = f"{k}={v}"
+                break
+        else:
+            lines.append(f"{k}={v}")
+    tmp = ENV + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, ENV)
+
+
+# --- network ----------------------------------------------------------------
+def lan():
+    if "--net" in sys.argv:
+        return ipaddress.ip_network(sys.argv[sys.argv.index("--net") + 1], strict=False)
+    if os.path.exists(ENV) and env().get("SCAN_NET"):
+        return ipaddress.ip_network(env()["SCAN_NET"], strict=False)
+    route = json.loads(sh("ip", "-j", "route", "get", "1.1.1.1").stdout or "[]")
+    if not route:
+        sys.exit("no network: use --net 192.168.1.0/24")
+    for a in json.loads(sh("ip", "-j", "-4", "addr", "show", "dev", route[0]["dev"]).stdout)[0]["addr_info"]:
+        if a["local"] == route[0]["prefsrc"]:
+            # a big network is cut to the /24 around this computer
+            return ipaddress.ip_network(f"{a['local']}/{max(a['prefixlen'], 24)}", strict=False)
+    sys.exit("no network: use --net 192.168.1.0/24")
+
+
+def rtsp_open(ip):
+    try:
+        with socket.create_connection((str(ip), 554), 1):
+            return True
+    except OSError:
+        return False
+
+
+def mac_of(ip):
+    out = sh("ip", "neigh", "show", str(ip)).stdout.split()
+    return out[out.index("lladdr") + 1].lower() if "lladdr" in out else ""
+
+
+def cameras():
+    hosts = list(lan().hosts())
+    with concurrent.futures.ThreadPoolExecutor(64) as ex:
+        return [(str(h), mac_of(h)) for h, ok in zip(hosts, ex.map(rtsp_open, hosts)) if ok]
+
+
+# --- commands ---------------------------------------------------------------
+def setup():
+    for tool in ("docker", "ip"):
+        if not shutil.which(tool):
+            sys.exit(f"{tool} is not installed")
+    if sh("docker", "compose", "version").returncode:
+        sys.exit("docker compose is not installed")
+    if sh("docker", "ps").returncode:
+        sys.exit("this user cannot use docker: sudo usermod -aG docker $USER, then log out and in")
+    for d in ("media", "state", "models"):
+        os.makedirs(f"{HERE}/{d}", exist_ok=True)
+    for src, dst in ((".env.example", ".env"), ("config/config.example.yml", "config/config.yml")):
+        if os.path.exists(f"{HERE}/{dst}"):
+            print("kept   ", dst)
+        else:
+            shutil.copy(f"{HERE}/{src}", f"{HERE}/{dst}")
+            print("created", dst)
+    os.chmod(ENV, 0o600)
+    print("next: ./yam scan, then fill in .env")
+
+
+def scan():
+    found = cameras()
+    if "--save" in sys.argv:
+        ip = sys.argv[sys.argv.index("--save") + 1]
+        mac = dict(found).get(ip)
+        if not mac:
+            sys.exit(f"no camera with RTSP at {ip}")
+        set_env(FRIGATE_CAM_IP=ip, CAM_MAC=mac)
+        return print("saved", ip, mac)
+    for ip, mac in found:
+        print(f"{ip:15}  {mac}")
+    if not found:
+        print("no camera found: is RTSP / Camera Account turned on, on the same network?")
+
+
+def chat_id():
+    e = env()
+    try:
+        url = f"{e.get('TG_API') or 'https://api.telegram.org'}/bot{e['TG_TOKEN']}/getUpdates"
+        with urllib.request.urlopen(url, timeout=20) as r:
+            chats = {m["chat"]["id"]: m["chat"] for u in json.load(r)["result"] if (m := u.get("message"))}
+    except OSError as ex:
+        sys.exit(f"Telegram said no ({getattr(ex, 'code', type(ex).__name__)}): check TG_TOKEN")
+    for i, c in chats.items():
+        print(i, c.get("title") or c.get("first_name", ""))
+    if not chats:
+        print("nothing yet: send any message to your bot, then run this again")
+
+
+def problems(e):
+    out = [f"{k} is empty in .env" for k in
+           ("FRIGATE_CAM_IP", "FRIGATE_CAM_USER", "FRIGATE_CAM_PASS", "TG_TOKEN", "TG_CHAT_ID") if not e.get(k)]
+    for k in ("FRIGATE_CAM_USER", "FRIGATE_CAM_PASS"):
+        if not re.fullmatch(r"[\w.-]*", e.get(k, ""), re.ASCII):
+            out.append(f"{k}: use only letters, digits, dot, dash and underscore")
+    if not os.path.exists(f"{HERE}/config/config.yml"):
+        out.append("config/config.yml is missing: run ./yam setup")
+    return out
+
+
+def start():
+    bad = problems(env())
+    if bad:
+        sys.exit("\n".join(bad))
+    if os.path.exists(OFF):
+        os.remove(OFF)
+    compose("up", "-d")
+
+
+def stop():
+    open(OFF, "w").close()
+    compose("--profile", "ai", "down")
+
+
+def password():
+    out = sh("docker", "compose", "logs", "--no-log-prefix", "frigate").stdout
+    hits = [l for l in out.splitlines() if re.search(r"(User|Password): ", l)]
+    print("\n".join(hits) or "not in the log any more. See 'reset_admin_password' in the Frigate docs")
+
+
+def containers():
+    ids = sh("docker", "compose", "ps", "-aq").stdout.split()
+    return json.loads(sh("docker", "inspect", *ids).stdout) if ids else []
+
+
+def service_name(c):
+    return c["Config"]["Labels"]["com.docker.compose.service"]
+
+
+def no_network(c):
+    nets = c["NetworkSettings"]["Networks"]
+    return c["State"]["Running"] and not any(n.get("IPAddress") for n in nets.values())
+
+
+def status():
+    for c in containers():
+        health = c["State"].get("Health", {}).get("Status", "")
+        print(f"{service_name(c):8} {c['State']['Status']} {health}{'  NO NETWORK' if no_network(c) else ''}")
+    r = sh("docker", "compose", "exec", "-T", "frigate", "curl", "-sf", "-m", "10", "localhost:5000/api/stats")
+    if r.returncode:
+        sys.exit("frigate is not answering")
+    s = json.loads(r.stdout)
+    for cam, v in s["cameras"].items():
+        print(f"{cam:8} picture {v['camera_fps']} fps · detection {v['detection_fps']} fps")
+    for d, v in s["detectors"].items():
+        print(f"{d:8} {v['inference_speed']} ms per look")
+
+
+def ai():
+    if sys.argv[2:] == ["off"]:
+        set_env(COMPOSE_PROFILES="", VLM_URL="")
+        sh("docker", "compose", "--profile", "ai", "rm", "-sf", "vlm")
+    elif sys.argv[2:] == ["on"]:
+        for f in MODEL_FILES:
+            dst = f"{HERE}/models/{f}"
+            if not os.path.exists(dst):
+                print("downloading", f)
+                subprocess.run(["curl", "-fL", "-C", "-", "-o", dst + ".part", MODEL_URL + f], check=True)
+                os.replace(dst + ".part", dst)
+        set_env(COMPOSE_PROFILES="ai", VLM_URL="http://vlm:8080")
+    else:
+        sys.exit("./yam ai on | off")
+    start()
+
+
+def heal():
+    if os.path.exists(OFF):
+        return
+    e = env()
+    if problems(e):
+        sys.exit("\n".join(problems(e)))
+    say = lambda *a: print(time.strftime("%F %T"), *a, flush=True)
+    recreate = False
+
+    # 1. The router gave the camera a new address (typical after a power cut)
+    ip, mac = e["FRIGATE_CAM_IP"], e.get("CAM_MAC", "").lower()
+    if mac and not (rtsp_open(ip) and mac_of(ip) == mac):
+        new = {m: i for i, m in cameras()}.get(mac)
+        if new and new != ip:
+            say(f"camera moved {ip} -> {new}")
+            set_env(FRIGATE_CAM_IP=new)
+            recreate = True
+        elif not new:
+            say("camera is not on the network")     # guard sends the warning
+
+    # 2. A container is running but lost its network. "docker restart" does not fix this.
+    cs = containers()
+    lost = [service_name(c) for c in cs if no_network(c)]
+    if lost:
+        say("no network:", *lost)
+        recreate = True
+
+    # 3. guard is stuck
+    for c in cs:
+        if service_name(c) == "guard" and c["State"].get("Health", {}).get("Status") == "unhealthy":
+            say("guard is stuck, restarting")
+            sh("docker", "restart", c["Id"])
+
+    # 4. Anything missing or stopped comes back here
+    r = sh("docker", "compose", "up", "-d", *(["--force-recreate"] if recreate else []))
+    if r.returncode:
+        sys.exit(r.stderr)
+    if recreate:
+        say("recreated")
+
+
+def service():
+    unit = f"""[Unit]
+Description=Lung Yam self-repair
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User={getpass.getuser()}
+ExecStart=/usr/bin/env python3 "{HERE}/yam" heal
+"""
+    timer = """[Unit]
+Description=Lung Yam self-repair every 2 minutes
+
+[Timer]
+OnBootSec=60
+OnUnitInactiveSec=120
+
+[Install]
+WantedBy=timers.target
+"""
+    for name, text in (("lungyam-heal.service", unit), ("lungyam-heal.timer", timer)):
+        subprocess.run(["sudo", "tee", f"/etc/systemd/system/{name}"], input=text, text=True,
+                       stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
+    subprocess.run(["sudo", "systemctl", "enable", "--now", "docker", "lungyam-heal.timer"], check=True)
+    print("done. Log: journalctl -u lungyam-heal")
+
+
+COMMANDS = {"setup": setup, "scan": scan, "chat-id": chat_id, "start": start, "stop": stop, "password": password,
+            "test": lambda: compose("exec", "-T", "guard", "python", "/app/guard.py", "--test"),
+            "status": status, "ai": ai, "heal": heal, "service": service}
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        sys.exit(__doc__)
+    COMMANDS[sys.argv[1]]()

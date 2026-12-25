@@ -1,0 +1,61 @@
+# Lung Yam: Frigate (sees) + guard (tells) + optional vlm (describes).
+name: lungyam
+services:
+  frigate:
+    image: ghcr.io/blakeblackshear/frigate:0.18.0
+    restart: unless-stopped
+    shm_size: "256mb"
+    environment:
+      FRIGATE_CAM_IP: ${FRIGATE_CAM_IP:?run ./yam scan --save IP}
+      FRIGATE_CAM_USER: ${FRIGATE_CAM_USER:?fill in .env}
+      FRIGATE_CAM_PASS: ${FRIGATE_CAM_PASS:?fill in .env}
+      FRIGATE_CAM_MAIN: ${FRIGATE_CAM_MAIN:-stream1}
+      FRIGATE_CAM_SUB: ${FRIGATE_CAM_SUB:-stream2}
+    volumes:
+      - ./config:/config
+      - ./media:/media/frigate
+      - type: tmpfs
+        target: /tmp/cache
+        tmpfs: { size: 1000000000 }
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      # Port 5000 (no login) is deliberately not published.
+      - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8971}:8971"
+
+  guard:
+    image: python:3.13-alpine
+    restart: unless-stopped
+    command: ["python", "-u", "/app/guard.py"]
+    init: true
+    environment:
+      FRIGATE_URL: http://frigate:5000
+      TG_TOKEN: ${TG_TOKEN:?fill in .env}
+      TG_CHAT_ID: ${TG_CHAT_ID:?run ./yam chat-id}
+      TG_API: ${TG_API:-https://api.telegram.org}
+      CAM_NAME: ${CAM_NAME:-}
+      ALERT_ZONES: ${ALERT_ZONES:-}
+      COOLDOWN: ${COOLDOWN:-300}
+      DOWN_AFTER: ${DOWN_AFTER:-600}
+      DAILY_HOUR: ${DAILY_HOUR:-}
+      VLM_URL: ${VLM_URL:-}
+    volumes:
+      - ./guard:/app:ro
+      - ./state:/state
+      - /etc/localtime:/etc/localtime:ro
+    healthcheck:
+      # guard.py touches this file on every loop
+      test: ["CMD", "python", "-c", "import os,time;assert time.time()-os.path.getmtime('/state/alive')<180"]
+      interval: 60s
+      start_period: 60s
+
+  vlm:
+    profiles: ["ai"]
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:51eedc876589a6ac3f0d99b62aa37a538250801c3045e9fdf344cd3c3bdd63fe
+    restart: unless-stopped
+    command: >-
+      -m /models/gemma-4-E2B-it-Q4_0.gguf
+      --mmproj /models/mmproj-gemma-4-E2B-it-Q8_0.gguf
+      -t ${VLM_THREADS:-4} -c 4096 -np 1 --reasoning-budget 0
+      --no-webui --host 0.0.0.0 --port 8080
+    volumes:
+      - ./models:/models:ro

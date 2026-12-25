@@ -1,0 +1,7 @@
+.env
+config/*
+!config/config.example.yml
+media/
+state/
+models/
+__pycache__/

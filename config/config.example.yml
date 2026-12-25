@@ -1,0 +1,33 @@
+# Frigate config for one camera. ./yam setup copies this to config.yml.
+# {FRIGATE_...} values come from .env, so there are no secrets here.
+mqtt:
+  enabled: false
+
+detectors:
+  cpu1:
+    type: cpu          # works on any PC; see README for Intel graphics
+
+record:
+  enabled: true
+  alerts: {retain: {days: 7}}
+  detections: {retain: {days: 7}}
+
+snapshots:
+  enabled: true
+  retain: {default: 7}
+
+objects:
+  track: [person]
+
+cameras:
+  cam1:
+    ffmpeg:
+      inputs:
+        - path: rtsp://{FRIGATE_CAM_USER}:{FRIGATE_CAM_PASS}@{FRIGATE_CAM_IP}:554/{FRIGATE_CAM_MAIN}
+          roles: [record]
+        - path: rtsp://{FRIGATE_CAM_USER}:{FRIGATE_CAM_PASS}@{FRIGATE_CAM_IP}:554/{FRIGATE_CAM_SUB}
+          roles: [detect]
+    detect:
+      enabled: true    # must be true, or the picture works but nobody is ever found
+      fps: 5
+version: 0.18-0
