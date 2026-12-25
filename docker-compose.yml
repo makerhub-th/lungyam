@@ -52,10 +52,17 @@ services:
     profiles: ["ai"]
     image: ghcr.io/ggml-org/llama.cpp:server@sha256:51eedc876589a6ac3f0d99b62aa37a538250801c3045e9fdf344cd3c3bdd63fe
     restart: unless-stopped
-    command: >-
-      -m /models/gemma-4-E2B-it-Q4_0.gguf
-      --mmproj /models/mmproj-gemma-4-E2B-it-Q8_0.gguf
-      -t ${VLM_THREADS:-4} -c 4096 -np 1 --reasoning-budget 0
-      --no-webui --host 0.0.0.0 --port 8080
+    # Finding people comes first. Without this, detection was 6x slower on a 4-core PC.
+    cpu_shares: 64
+    # Wait for Frigate: on a hard disk, loading both at once delays watching by minutes.
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        until curl -sf -m 5 -o /dev/null http://frigate:5000/api/version; do sleep 5; done;
+        exec /app/llama-server
+        -m /models/gemma-4-E2B-it-Q4_0.gguf
+        --mmproj /models/mmproj-gemma-4-E2B-it-Q8_0.gguf
+        -t ${VLM_THREADS:-4} -c 4096 -np 1 --reasoning-budget 0
+        --no-webui --host 0.0.0.0 --port 8080
     volumes:
       - ./models:/models:ro

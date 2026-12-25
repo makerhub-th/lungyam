@@ -76,11 +76,17 @@ def api(path, raw=False):
 
 
 def picture(cam, event=None):
-    for path in ([f"events/{event}/snapshot.jpg?bbox=1&h=720"] if event else []) + [f"{cam}/latest.jpg?h=720"]:
-        try:
-            return api(path, raw=True)
-        except Exception as ex:
-            log("no picture from", path.split("?")[0], why(ex))
+    try:
+        if event:
+            return api(f"events/{event}/snapshot.jpg?bbox=1&h=720", raw=True)
+    except Exception as ex:
+        log("no snapshot for", event, why(ex))
+    try:
+        # Without video Frigate returns a "No frames" sign, which is not a picture
+        if api("stats")["cameras"][cam].get("camera_fps", 0) > 0:
+            return api(f"{cam}/latest.jpg?h=720", raw=True)
+    except Exception as ex:
+        log("no live picture from", cam, why(ex))
     return None
 
 
@@ -102,8 +108,19 @@ def describe(img):
         "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(f"{VLM}/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=180) as r:
+    with urllib.request.urlopen(req, timeout=300) as r:
         return json.load(r)["choices"][0]["message"]["content"].strip()
+
+
+def describe_when_ready(img, tries=20, wait=30):
+    """After a power cut the model needs minutes to load, so wait for it."""
+    for left in range(tries - 1, -1, -1):
+        try:
+            return describe(img)
+        except urllib.error.URLError as ex:          # HTTPError is a URLError too
+            if left == 0 or getattr(ex, "code", 503) != 503:
+                raise
+        time.sleep(wait)
 
 
 jobs = queue.Queue(maxsize=5)
@@ -114,7 +131,7 @@ def caption_worker():
         message_id, text, img = jobs.get()
         t = time.time()
         try:
-            words = describe(img)
+            words = describe_when_ready(img)
             if words:
                 tg("editMessageCaption", {"chat_id": CHAT, "message_id": message_id,
                                           "caption": f"{text}\n🤖 {words}"[:1024]})
@@ -243,7 +260,7 @@ def main():
         for cam in api("stats")["cameras"]:
             img = picture(cam)
             if not img or not tell(f"🧪 ทดสอบลุงยาม · {label(cam)} · ภาพสด", img):
-                sys.exit("TEST FAILED")
+                sys.exit(f"TEST FAILED: {'no picture from ' + cam if not img else 'could not send to Telegram'}")
             print("sent", cam)
         return
     if VLM:

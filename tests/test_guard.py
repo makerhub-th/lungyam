@@ -14,8 +14,9 @@ class Rules(unittest.TestCase):
     def setUp(self):
         self.sent, self.online = [], True
         self.st = guard.new_state()
+        self.fps = 5
         for p in (mock.patch.object(guard, "tell", self.tell), mock.patch.object(guard, "log"),
-                  mock.patch.object(guard, "picture", lambda *a: b"jpg"), mock.patch.object(guard, "ZONES", set())):
+                  mock.patch.object(guard, "api", self.api), mock.patch.object(guard, "ZONES", set())):
             p.start()
             self.addCleanup(p.stop)
 
@@ -24,6 +25,20 @@ class Rules(unittest.TestCase):
             return None
         self.sent.append(text)
         return {"message_id": len(self.sent)}
+
+    def api(self, path, raw=False):
+        if path == "stats":
+            return {"cameras": {"cam1": {"camera_fps": self.fps}}}
+        if path.startswith("events/gone"):
+            raise OSError("404")
+        return path.encode()
+
+    def test_no_frames_sign_is_never_sent(self):
+        self.assertIn(b"events/a", guard.picture("cam1", "a"))
+        self.assertIn(b"latest", guard.picture("cam1", "gone"))
+        self.fps = 0
+        self.assertIsNone(guard.picture("cam1", "gone"))
+        self.assertIsNone(guard.picture("cam1"))
 
     def test_one_alert_per_event(self):
         for now in (1001, 1006, 9999):
@@ -69,6 +84,14 @@ class Rules(unittest.TestCase):
             self.assertIn("gaet", guard.config_warnings(cfg)[0])
         with mock.patch.object(guard, "ZONES", {"gate"}):
             self.assertEqual(guard.config_warnings(cfg), [])
+
+    def test_caption_waits_for_the_model(self):
+        busy = guard.urllib.error.HTTPError("u", 503, "Loading model", None, None)
+        with mock.patch.object(guard, "describe", side_effect=[busy, guard.urllib.error.URLError("refused"), "ok"]):
+            self.assertEqual(guard.describe_when_ready(b"", tries=5, wait=0), "ok")
+        bad = guard.urllib.error.HTTPError("u", 400, "bad", None, None)
+        with mock.patch.object(guard, "describe", side_effect=[bad, "never"]):
+            self.assertRaises(guard.urllib.error.HTTPError, guard.describe_when_ready, b"", 5, 0)
 
 
 if __name__ == "__main__":
